@@ -54,23 +54,33 @@ def _restart_mirror_daemon(client, mirror_nodes, ceph_cluster):
     )
 
 
+def _join_fs_path(*parts):
+    """Join mount/fs path segments without introducing double slashes."""
+    if not parts:
+        return "/"
+    joined = "/" + "/".join(str(p).strip("/") for p in parts if p is not None)
+    return joined.rstrip("/") or "/"
+
+
 def _create_snap(client, mount_dir, mirror_path, snap_name):
-    client.exec_command(
-        sudo=True,
-        cmd="mkdir %s%s.snap/%s" % (mount_dir, mirror_path, snap_name),
-    )
+    snap_dir = _join_fs_path(mount_dir, mirror_path, ".snap", snap_name)
+    client.exec_command(sudo=True, cmd="mkdir %s" % snap_dir)
 
 
 def _write_payload(client, mount_dir, mirror_path, label):
-    """Smallfile create under a unique subdir so each snap has a delta."""
-    top = "%s%s/%s" % (mount_dir, mirror_path, label)
+    """Write a small unique payload so each snap has a delta.
+
+    Prefer plain dd/touch over smallfile — fuse mounts often trip smallfile's
+    starting-gate timeout ("only 0 threads reached starting gate within 3 sec").
+    """
+    top = _join_fs_path(mount_dir, mirror_path, label)
     client.exec_command(sudo=True, cmd="mkdir -p %s" % top)
     client.exec_command(
         sudo=True,
         cmd=(
-            "python3 /home/cephuser/smallfile/smallfile_cli.py "
-            "--operation create --threads 1 --file-size 1 "
-            "--files 5 --files-per-dir 1 --dirs-per-dir 1 --top %s" % top
+            "for i in $(seq 1 5); do "
+            "dd if=/dev/urandom of=%s/file_$i bs=4K count=1 status=none; "
+            "done" % top
         ),
     )
 
@@ -123,9 +133,8 @@ def _verify_checksum(
 @retry(CommandFailed, tries=20, delay=30, backoff=1)
 def _wait_snap_on_mount(client, mount_dir, mirror_path, snap_name):
     """Poll .snap listing on a mounted path until snap_name appears."""
-    out, _ = client.exec_command(
-        sudo=True, cmd="ls %s%s.snap" % (mount_dir, mirror_path)
-    )
+    snap_root = _join_fs_path(mount_dir, mirror_path, ".snap")
+    out, _ = client.exec_command(sudo=True, cmd="ls %s" % snap_root)
     snaps = out.strip().split()
     log.info("Snaps on mount: %s", snaps)
     if snap_name not in snaps:
@@ -215,10 +224,11 @@ def run(ceph_cluster, **kw):
         rand = "".join(
             random.choice(string.ascii_lowercase + string.digits) for _ in range(8)
         )
+        # Trailing slash kept for mirror CLI path; host paths go through _join_fs_path.
         mirror_path = "/cascade_%s/" % rand
-        mount_a = "/mnt/cephfs_a_%s/" % rand
-        mount_b = "/mnt/cephfs_b_%s/" % rand
-        mount_c = "/mnt/cephfs_c_%s/" % rand
+        mount_a = "/mnt/cephfs_a_%s" % rand
+        mount_b = "/mnt/cephfs_b_%s" % rand
+        mount_c = "/mnt/cephfs_c_%s" % rand
 
         log.info("Mounting %s on A, B, C and creating mirror path", mirror_path)
         fs_util_a.fuse_mount(
@@ -235,7 +245,9 @@ def run(ceph_cluster, **kw):
             (client_b, mount_b),
             (client_c, mount_c),
         ):
-            client.exec_command(sudo=True, cmd="mkdir -p %s%s" % (mount, mirror_path))
+            client.exec_command(
+                sudo=True, cmd="mkdir -p %s" % _join_fs_path(mount, mirror_path)
+            )
 
         mirror_ab.add_path_for_mirroring(client_a, fs_name, mirror_path)
         mirror_bc.add_path_for_mirroring(client_b, fs_name, mirror_path)
