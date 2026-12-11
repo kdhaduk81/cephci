@@ -17,6 +17,7 @@ import time
 import traceback
 
 from ceph.ceph import CommandFailed
+from tests.cephadm.cephadm_agent.helpers import ensure_packet_filter_cli
 from tests.cephfs.cephfs_mirroring.cephfs_mirroring_utils import CephfsMirroringUtils
 from tests.cephfs.cephfs_utilsV1 import FsUtils
 from utility.log import Log
@@ -33,20 +34,34 @@ def _upload_md5(clients):
 
 
 def _block_site_c_from_b(mirror_node, mon_ips):
-    """Drop traffic between Site B mirror node and Site C mons (iptables)."""
+    """Drop traffic between Site B mirror node and Site C mons (iptables).
+
+    RHEL 10 images often ship without iptables; install/resolve via
+    ensure_packet_filter_cli (iptables or iptables-nft).
+    """
+    iptables = ensure_packet_filter_cli(mirror_node)
     log.info(
-        "[Site B] Blocking hop B→C: DROP iptables to/from Site C mon IPs %s "
+        "[Site B] Blocking hop B→C: %s DROP to/from Site C mon IPs %s "
         "on Site B mirror node (A→B must stay up)",
+        iptables,
         mon_ips,
     )
     for ip in mon_ips:
-        mirror_node.exec_command(sudo=True, cmd="iptables -A OUTPUT -d %s -j DROP" % ip)
-        mirror_node.exec_command(sudo=True, cmd="iptables -A INPUT -s %s -j DROP" % ip)
+        mirror_node.exec_command(
+            sudo=True, cmd="%s -A OUTPUT -d %s -j DROP" % (iptables, ip)
+        )
+        mirror_node.exec_command(
+            sudo=True, cmd="%s -A INPUT -s %s -j DROP" % (iptables, ip)
+        )
 
 
 def _unblock_site_c_from_b(mirror_node):
-    log.info("[Site B] Restoring hop B→C: flushing iptables on Site B mirror node")
-    mirror_node.exec_command(sudo=True, cmd="iptables -F", check_ec=False)
+    iptables = ensure_packet_filter_cli(mirror_node)
+    log.info(
+        "[Site B] Restoring hop B→C: flushing rules via %s on Site B mirror node",
+        iptables,
+    )
+    mirror_node.exec_command(sudo=True, cmd="%s -F" % iptables, check_ec=False)
 
 
 def _restart_mirror_daemon(client, mirror_nodes, ceph_cluster, site_label="Site B"):
