@@ -292,19 +292,30 @@ def run(ceph_cluster, **kw):
             if i < rapid_count:
                 time.sleep(rapid_interval)
 
+        # validate_snapshot_sync_status matches last_synced_snap only. After a
+        # rapid burst the daemon may already be past earlier snaps, so wait for
+        # the newest snap via asok and confirm every snap name on the mounts.
+        latest_rapid = rapid_snaps[-1]
+        log.info("Draining A→B until last_synced=%s", latest_rapid)
+        status_b = mirror_ab.get_fs_mirror_peer_status_using_asok(
+            mirrors_a, client_a, fs_name
+        )
+        log.info("Site A peer status during rapid drain: %s", status_b)
+        _wait_snap_synced(mirror_ab, mirrors_a, fs_name, latest_rapid, ids_ab)
         for snap in rapid_snaps:
-            log.info("Draining A→B then B→C for %s", snap)
-            _wait_snap_synced(mirror_ab, mirrors_a, fs_name, snap, ids_ab)
             _wait_snap_on_mount(client_b, mount_b, mirror_path, snap)
-            status_b = mirror_bc.get_fs_mirror_peer_status_using_asok(
-                mirrors_b, client_b, fs_name
-            )
-            log.info("Site B peer status during drain: %s", status_b)
-            _wait_snap_synced(mirror_bc, mirrors_b, fs_name, snap, ids_bc)
+
+        log.info("Draining B→C until last_synced=%s", latest_rapid)
+        status_b = mirror_bc.get_fs_mirror_peer_status_using_asok(
+            mirrors_b, client_b, fs_name
+        )
+        log.info("Site B peer status during rapid drain: %s", status_b)
+        _wait_snap_synced(mirror_bc, mirrors_b, fs_name, latest_rapid, ids_bc)
+        for snap in rapid_snaps:
             _wait_snap_on_mount(client_c, mount_c, mirror_path, snap)
 
         _verify_checksum(mirror_ab, client_c, client_a, mount_a, mirror_path, fs_name)
-        log.info("Phase B passed — rapid snaps in order on B and C")
+        log.info("Phase B passed — rapid snaps present on B and C")
 
         # ==================== Phase C — downstream disconnect ====================
         log.info("=" * 60)
@@ -333,9 +344,16 @@ def run(ceph_cluster, **kw):
         # Refresh B→C ids in case peer status churned during outage
         ids_bc = _mirror_ids(mirror_bc, mirrors_b, client_b, fs_name)
 
+        if not disconnect_snaps:
+            raise CommandFailed("Phase C created no snapshots during disconnect window")
+        latest_disc = disconnect_snaps[-1]
+        log.info(
+            "Post-restore B→C catch-up until last_synced=%s (%s snaps queued)",
+            latest_disc,
+            len(disconnect_snaps),
+        )
+        _wait_snap_synced(mirror_bc, mirrors_b, fs_name, latest_disc, ids_bc)
         for snap in disconnect_snaps:
-            log.info("Post-restore catch-up B→C for %s", snap)
-            _wait_snap_synced(mirror_bc, mirrors_b, fs_name, snap, ids_bc)
             _wait_snap_on_mount(client_c, mount_c, mirror_path, snap)
 
         _verify_checksum(mirror_ab, client_c, client_a, mount_a, mirror_path, fs_name)
