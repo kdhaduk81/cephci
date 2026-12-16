@@ -28,6 +28,10 @@ DEFAULT_PATH_COUNT = 30
 DEFAULT_REBALANCE_WAIT = 310
 # Consistent hashing is rarely exact; allow ±5 around path_count/3.
 BALANCE_SLACK = 5
+# Seconds to wait for a specific restarted daemon's container.
+DAEMON_START_TIMEOUT = 300
+# Seconds to wait for target marker to appear after sync.
+TARGET_MARKER_TIMEOUT = 120
 
 
 def _rand_suffix(length=6):
@@ -37,7 +41,7 @@ def _rand_suffix(length=6):
 
 
 def _sha256(client, path):
-    out, _ = client.exec_command(sudo=True, cmd="sha256sum %s" % path)
+    out, _ = client.exec_command(sudo=True, cmd="sha256sum '%s'" % path)
     return out.strip().split()[0]
 
 
@@ -190,6 +194,36 @@ def _assert_roughly_balanced(assignment, path_count, slack=BALANCE_SLACK):
             )
 
 
+def _wait_for_host_mirror_running(mirror_node, hostname, timeout=DAEMON_START_TIMEOUT):
+    """Poll podman until cephfs-mirror is running on a specific host."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        out, _ = mirror_node.exec_command(
+            sudo=True,
+            cmd="podman ps --format '{{.Names}}' --filter name=cephfs-mirror",
+            check_ec=False,
+        )
+        running = bool(out and "cephfs-mirror" in out)
+        log.info("Waiting for mirror on %s running=%s", hostname, running)
+        if running:
+            return
+        time.sleep(10)
+    raise CommandFailed(
+        "cephfs-mirror on %s did not become running within %ds" % (hostname, timeout)
+    )
+
+
+def _resolve_snap_marker(client, snap_root, snap_name, fallback_path):
+    """Return marker path under a .snap entry matching snap_name (prefix-safe)."""
+    out, _ = client.exec_command(
+        sudo=True, cmd="ls -1 '%s'" % snap_root, check_ec=False
+    )
+    for entry in (out or "").split():
+        if snap_name in entry:
+            return "%s/%s/rebalance_marker.dat" % (snap_root, entry)
+    return fallback_path
+
+
 def run(ceph_cluster, **kw):
     """
     CEPH-83633200 / TC-CP-004 — multi-daemon directory rebalancing.
@@ -229,6 +263,7 @@ def run(ceph_cluster, **kw):
     suffix = _rand_suffix()
     base_dir_name = "mirror_rebalance_%s" % suffix
     fuse_mount = "/mnt/cephfs_rebalance_%s" % suffix
+    base_path = None
     target_fuse_mount = None
     mirrored_paths = []
     scaled_placement = False
@@ -250,41 +285,42 @@ def run(ceph_cluster, **kw):
         fs_util_ceph2.auth_list(target_clients)
 
         # ------------------------------------------------------------------
-        # Ensure 3 cephfs-mirror daemons (borrow MDS hosts if needed)
+        # Always pin to exactly 3 cephfs-mirror daemons (closed-world).
         # ------------------------------------------------------------------
         daemons = _list_mirror_daemons(src)
         original_placement_hosts = sorted({d["hostname"] for d in daemons})
         log.info("Existing cephfs-mirror daemons: %s", daemons)
 
-        if len(daemons) < 3:
-            mirror_hosts = [n.node.hostname for n in cephfs_mirror_nodes]
-            mds_hosts = [
-                n.node.hostname for n in (source_cluster.get_ceph_objects("mds") or [])
-            ]
-            placement_hosts = []
-            for host in mirror_hosts + mds_hosts:
-                if host not in placement_hosts:
-                    placement_hosts.append(host)
-                if len(placement_hosts) >= 3:
-                    break
-            if len(placement_hosts) < 3:
-                log.error(
-                    "Need 3 hosts for cephfs-mirror placement; found %s",
-                    placement_hosts,
-                )
-                return 1
-            placement = "3 %s" % " ".join(placement_hosts[:3])
-            log.info("Scaling cephfs-mirror placement to: %s", placement)
+        mirror_hosts = [n.node.hostname for n in cephfs_mirror_nodes]
+        mds_hosts = [
+            n.node.hostname for n in (source_cluster.get_ceph_objects("mds") or [])
+        ]
+        placement_hosts = []
+        for host in mirror_hosts + mds_hosts:
+            if host not in placement_hosts:
+                placement_hosts.append(host)
+            if len(placement_hosts) >= 3:
+                break
+        if len(placement_hosts) < 3:
+            log.error(
+                "Need 3 hosts for cephfs-mirror placement; found %s",
+                placement_hosts,
+            )
+            return 1
+
+        desired_hosts = sorted(placement_hosts[:3])
+        current_hosts = sorted({d["hostname"] for d in daemons})
+        if current_hosts != desired_hosts or len(daemons) != 3:
+            placement = "3 %s" % " ".join(desired_hosts)
+            log.info("Pinning cephfs-mirror placement to: %s", placement)
             src.exec_command(
                 sudo=True,
                 cmd="ceph orch apply cephfs-mirror --placement='%s'" % placement,
             )
             scaled_placement = True
             fs_util_ceph1.validate_services(src, "cephfs-mirror")
-            # Allow orch to settle and extend local node list with MDS nodes
-            # that may now host a mirror daemon.
             for node in source_cluster.get_ceph_objects("mds") or []:
-                if node.node.hostname in placement_hosts[:3]:
+                if node.node.hostname in desired_hosts:
                     if node not in cephfs_mirror_nodes:
                         cephfs_mirror_nodes.append(node)
             time.sleep(20)
@@ -298,17 +334,17 @@ def run(ceph_cluster, **kw):
             )
             return 1
 
-        # Prefer three distinct hostnames; keep stable order.
         host_to_daemon = {}
         for d in daemons:
             host_to_daemon.setdefault(d["hostname"], d)
         if len(host_to_daemon) < 3:
             log.error(
                 "Need 3 distinct mirror hosts; got %s",
-                list(host_to_daemon.keys()),
+                sorted(host_to_daemon.keys()),
             )
             return 1
-        selected_hosts = list(host_to_daemon.keys())[:3]
+        # Deterministic D1/D2/D3 across runs.
+        selected_hosts = sorted(host_to_daemon.keys())[:3]
         d1_host, d2_host, d3_host = selected_hosts
         d3_daemon_name = host_to_daemon[d3_host]["daemon_name"]
         log.info(
@@ -345,30 +381,32 @@ def run(ceph_cluster, **kw):
         # ------------------------------------------------------------------
         # Create path_count mirrored directories under one fuse mount
         # ------------------------------------------------------------------
-        src.exec_command(sudo=True, cmd="mkdir -p %s" % fuse_mount)
+        src.exec_command(sudo=True, cmd="mkdir -p '%s'" % fuse_mount)
         fs_util_ceph1.fuse_mount(
             [src],
             fuse_mount,
             extra_params=" --client_fs %s" % source_fs,
         )
         base_path = "%s/%s" % (fuse_mount, base_dir_name)
-        src.exec_command(sudo=True, cmd="mkdir -p %s" % base_path)
+        src.exec_command(sudo=True, cmd="mkdir -p '%s'" % base_path)
 
         for i in range(1, path_count + 1):
             name = "dir_%03d" % i
             abs_dir = "%s/%s" % (base_path, name)
             mirror_path = "/%s/%s/" % (base_dir_name, name)
-            src.exec_command(sudo=True, cmd="mkdir -p %s" % abs_dir)
+            src.exec_command(sudo=True, cmd="mkdir -p '%s'" % abs_dir)
             src.exec_command(
                 sudo=True,
-                cmd="dd if=/dev/urandom of=%s/seed.dat bs=64K count=1 status=none"
-                % abs_dir,
+                cmd=(
+                    "dd if=/dev/urandom of='%s/seed.dat' "
+                    "bs=64K count=1 status=none" % abs_dir
+                ),
             )
             fs_mirroring_utils.add_path_for_mirroring(src, source_fs, mirror_path)
             mirrored_paths.append(mirror_path)
             src.exec_command(
                 sudo=True,
-                cmd="mkdir %s/.snap/snap_init" % abs_dir,
+                cmd="mkdir '%s/.snap/snap_init'" % abs_dir,
                 check_ec=False,
             )
 
@@ -428,7 +466,6 @@ def run(ceph_cluster, **kw):
         d3_before = set(initial.get(d3_host, set()))
         if not d3_before:
             raise AssertionError("D3 (%s) has no paths before stop" % d3_host)
-        # Prefer a path owned by D3 that will move when D3 stops.
         moved_candidate = sorted(d3_before)[0]
         log.info("Tracking path owned by D3 before stop: %s", moved_candidate)
 
@@ -462,13 +499,7 @@ def run(ceph_cluster, **kw):
             require_all_hosts=True,
             min_per_host=1,
         )
-        if after_stop.get(d3_host):
-            # D3 should not still own paths while stopped; tolerate empty.
-            log.warning(
-                "D3 still listed in assignment map: %s", after_stop.get(d3_host)
-            )
-        still_on_d3_only = d3_before - after_stop[d1_host] - after_stop[d2_host]
-        # Paths formerly on D3 must appear on survivors.
+        # after_stop is survivor-only; absorption check is sufficient.
         missing_from_survivors = d3_before - (after_stop[d1_host] | after_stop[d2_host])
         if missing_from_survivors:
             raise AssertionError(
@@ -479,7 +510,6 @@ def run(ceph_cluster, **kw):
             "Redistribution OK after D3 stop: %s (former D3 paths absorbed)",
             {h: len(p) for h, p in after_stop.items()},
         )
-        log.info("still_on_d3_only=%s", still_on_d3_only or "none")
 
         # ------------------------------------------------------------------
         # Step 4: start D3 → reassume a share
@@ -487,11 +517,12 @@ def run(ceph_cluster, **kw):
         log.info("=== Step 4: start D3 and wait for rebalance ===")
         src.exec_command(sudo=True, cmd="ceph orch daemon start %s" % d3_daemon_name)
         stopped_daemon_name = None
-        CephfsMirroringUtils.wait_for_daemon_running(
-            src, [mirror_nodes_by_host[d3_host]], ceph_cluster=source_cluster
+        # wait_for_daemon_running(..., ceph_cluster=) returns when *any* mirror
+        # is up; wait for D3's host specifically.
+        _wait_for_host_mirror_running(
+            mirror_nodes_by_host[d3_host], d3_host, timeout=DAEMON_START_TIMEOUT
         )
         time.sleep(15)
-        # Refresh daemon name list / asok after restart
         daemon_names = fs_mirroring_utils.get_daemon_name(src)
 
         after_start = _wait_for_path_assignment(
@@ -529,11 +560,11 @@ def run(ceph_cluster, **kw):
         marker = "%s/rebalance_marker.dat" % verify_abs
         src.exec_command(
             sudo=True,
-            cmd="dd if=/dev/urandom of=%s bs=1M count=2 status=none" % marker,
+            cmd=("dd if=/dev/urandom of='%s' bs=1M count=2 status=none" % marker),
         )
         src_digest = _sha256(src, marker)
         snap_name = "snap_rebalance_verify"
-        src.exec_command(sudo=True, cmd="mkdir %s/.snap/%s" % (verify_abs, snap_name))
+        src.exec_command(sudo=True, cmd="mkdir '%s/.snap/%s'" % (verify_abs, snap_name))
 
         wait_for_idle(
             fs_mirroring_utils,
@@ -546,37 +577,44 @@ def run(ceph_cluster, **kw):
         )
 
         target_fuse_mount = "/mnt/cephfs_rebalance_tgt_%s" % suffix
-        tgt.exec_command(sudo=True, cmd="mkdir -p %s" % target_fuse_mount)
+        tgt.exec_command(sudo=True, cmd="mkdir -p '%s'" % target_fuse_mount)
         fs_util_ceph2.fuse_mount(
             [tgt],
             target_fuse_mount,
             extra_params=" --client_fs %s" % target_fs,
         )
-        # Live tree and snapshot both should carry the marker after sync.
         tgt_marker = "%s/%s/%s/rebalance_marker.dat" % (
             target_fuse_mount,
             base_dir_name,
             verify_name,
         )
-        tgt_snap_marker = "%s/%s/%s/.snap/%s/rebalance_marker.dat" % (
+        tgt_snap_root = "%s/%s/%s/.snap" % (
             target_fuse_mount,
             base_dir_name,
             verify_name,
-            snap_name,
         )
-        # Snapshot directory names may be prefixed; resolve via ls if needed.
-        deadline = time.time() + 120
+        tgt_snap_marker = "%s/%s/rebalance_marker.dat" % (tgt_snap_root, snap_name)
+
+        deadline = time.time() + TARGET_MARKER_TIMEOUT
         tgt_digest = None
         while time.time() < deadline:
             try:
                 tgt_digest = _sha256(tgt, tgt_marker)
                 break
-            except Exception:
+            except Exception as live_exc:
+                log.info("Live target marker not ready (%s): %s", tgt_marker, live_exc)
                 try:
-                    tgt_digest = _sha256(tgt, tgt_snap_marker)
+                    resolved = _resolve_snap_marker(
+                        tgt, tgt_snap_root, snap_name, tgt_snap_marker
+                    )
+                    tgt_digest = _sha256(tgt, resolved)
                     break
-                except Exception as exc:
-                    log.info("Waiting for target marker to appear: %s", exc)
+                except Exception as snap_exc:
+                    log.info(
+                        "Snap target marker not ready (%s): %s",
+                        tgt_snap_marker,
+                        snap_exc,
+                    )
                     time.sleep(10)
         if not tgt_digest:
             raise CommandFailed(
@@ -637,25 +675,31 @@ def run(ceph_cluster, **kw):
                     log.warning("destroy_cephfs_mirroring: %s", destroy_exc)
 
             if src:
+                if base_path:
+                    src.exec_command(
+                        sudo=True,
+                        cmd="rm -rf '%s'" % base_path,
+                        check_ec=False,
+                    )
                 src.exec_command(
-                    sudo=True, cmd="umount -l %s" % fuse_mount, check_ec=False
+                    sudo=True, cmd="umount -l '%s'" % fuse_mount, check_ec=False
                 )
                 src.exec_command(
-                    sudo=True, cmd="rm -rf %s" % fuse_mount, check_ec=False
+                    sudo=True, cmd="rm -rf '%s'" % fuse_mount, check_ec=False
                 )
             if tgt and target_fuse_mount:
                 tgt.exec_command(
                     sudo=True,
-                    cmd="umount -l %s" % target_fuse_mount,
+                    cmd="umount -l '%s'" % target_fuse_mount,
                     check_ec=False,
                 )
                 tgt.exec_command(
                     sudo=True,
-                    cmd="rm -rf %s" % target_fuse_mount,
+                    cmd="rm -rf '%s'" % target_fuse_mount,
                     check_ec=False,
                 )
 
-            # Restore prior 2-node (or original) placement if we scaled up.
+            # Restore prior placement if we changed it.
             if scaled_placement and src and original_placement_hosts:
                 if len(original_placement_hosts) >= 2:
                     restore = "%d %s" % (
