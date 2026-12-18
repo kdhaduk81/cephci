@@ -357,7 +357,7 @@ tests:
       polarion-id: "CEPH-83632425"
   - test:
       abort-on-fail: false
-      desc: "Validate snapdiff/blockdiff scenarios — truncate, empty-clones, sparse-file, directory-rename (PR 6327)"
+      desc: "Validate snapdiff/blockdiff scenarios — truncate, empty-clones (IBMCEPH-21571), sparse-file, directory-rename, intra-object shrink (23403), hole-object create (19433), dirfrag split (23400), name delta (22969)"
       clusters:
         ceph1:
           config:

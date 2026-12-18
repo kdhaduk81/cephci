@@ -11,7 +11,8 @@ Ported from upstream qa/tasks/cephfs/test_mirroring.py:
    Size-only truncate / sparse grow must update remote size when blockdiff
    returns zero changed extents.
 
-2. test_cephfs_mirror_blockdiff_empty_clones (PR #73531 / #82726)
+2. test_cephfs_mirror_blockdiff_empty_clones (PR #73531 / #82726,
+   IBMCEPH-21571)
    Blockdiff must handle objects that are empty on both sides of a snapshot
    (adjacent size-0 LIST_SNAPS entries) without crashing the MDS.
 
@@ -22,6 +23,25 @@ Ported from upstream qa/tasks/cephfs/test_mirroring.py:
 4. test_cephfs_mirror_incremental_sync_with_directory_rename (PR #70757)
    Unchanged descendants survive same-parent rename, cross-parent rename,
    and same-name directory replacement across snapdiff sync.
+
+ON_QA blockdiff / snapdiff fixes (files are larger than the 16 MiB blockdiff
+threshold so the daemon takes the blockdiff path):
+
+5. IBMCEPH-23403 / tracker 79753 / PR #71921
+   Truncate inside an object, then sparse-regrow to the original size.
+   The peer tail must be zeros; matching sizes alone are not enough.
+
+6. IBMCEPH-19433 / tracker 79011 / PR #70901
+   An object that does not exist in the older snapshot and is written
+   before the newer snapshot must be copied in full.
+
+7. IBMCEPH-23400 / tracker 82368 / PR #73279
+   A dirfrag split between snapshots must not stall snapdiff; every name
+   created after the split reaches the peer.
+
+8. IBMCEPH-22969 / trackers 80635, 80639, 80640, 81447, 81506 / PR #71920
+   Snapdiff must apply a deleted name, a created name, and a new hardlink
+   in one incremental sync.
 
 Uses ceph-fuse mounts. No asok — waits via
 ``ceph fs snapshot mirror status`` and verifies with md5sum_script helper.
@@ -69,7 +89,25 @@ def _scenario_dirs(suffix):
         "sparse": f"sparse_sync_{suffix}",
         "rename": f"directory_rename_{suffix}",
         "sparse_file": "sparse",
+        "shrink": f"intra_shrink_{suffix}",
+        "hole": f"hole_fill_{suffix}",
+        "split": f"dirfrag_split_{suffix}",
+        "names": f"name_delta_{suffix}",
     }
+
+
+def _scenario_dir_names(dirs):
+    """Top-level dirs created by this module (cleanup + mirror remove)."""
+    return [
+        dirs["pure"],
+        dirs["empty"],
+        dirs["sparse"],
+        dirs["rename"],
+        dirs["shrink"],
+        dirs["hole"],
+        dirs["split"],
+        dirs["names"],
+    ]
 
 
 def _write_file(client, path, content):
@@ -184,6 +222,72 @@ def _safe_umount_and_rm(client, mnt):
         log.warning("Skipping rm -rf %s — still a mountpoint after umount -l", mnt)
         return
     client.exec_command(sudo=True, cmd=f"rm -rf {mnt}", check_ec=False)
+
+
+def _nonzero_span(client, path, offset, length):
+    """Count non-zero bytes in ``path[offset:offset+length]``."""
+    script = (
+        "import pathlib\n"
+        f"data = pathlib.Path({path!r}).read_bytes()\n"
+        f"span = data[{offset}:{offset + length}]\n"
+        "print(sum(byte != 0 for byte in span))\n"
+    )
+    out, _ = client.exec_command(sudo=True, cmd=f"python3 -c {json.dumps(script)}")
+    return int(out.strip())
+
+
+def _dirfrag_ls(client, mds_name, path):
+    """Return frag dicts from ``ceph tell mds.<name> dirfrag ls``, or None."""
+    out, err = client.exec_command(
+        sudo=True,
+        cmd=f"ceph tell mds.{mds_name} dirfrag ls {path} --format=json",
+        check_ec=False,
+    )
+    blob = (out or "") + (err or "")
+    start = blob.find("{")
+    if start < 0:
+        return None
+    try:
+        return json.loads(blob[start:]).get("frags") or []
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        return None
+
+
+def _split_dirfrag(client, fs_name, path, bits=3, timeout=60):
+    """Split ``path`` on the MDS that has it cached. Return the frag list.
+
+    ``bits=3`` yields 8 leaves. Does not change ``mds_bal_split_size``.
+    """
+    mds_names = FsUtils.get_active_mdss(client, fs_name)
+    if not mds_names:
+        raise CommandFailed(f"No active MDS for {fs_name}")
+
+    owner = None
+    for mds_name in mds_names:
+        frags = _dirfrag_ls(client, mds_name, path)
+        if frags is not None:
+            owner = mds_name
+            break
+    if owner is None:
+        raise CommandFailed(f"dirfrag ls failed for {path} on active MDS {mds_names}")
+
+    client.exec_command(
+        sudo=True,
+        cmd=f"ceph tell mds.{owner} dirfrag split {path} 0/0 {bits}",
+    )
+    expected = 1 << bits
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        last = _dirfrag_ls(client, owner, path)
+        if last is not None and len(last) >= expected:
+            log.info("dirfrag split %s on mds.%s: %s frags", path, owner, len(last))
+            return last
+        time.sleep(2)
+    raise CommandFailed(
+        f"dirfrag split {path} on mds.{owner}: expected >= {expected} frags, "
+        f"last={last}"
+    )
 
 
 def _assert_no_new_crashes(fs_util, client, context):
@@ -337,13 +441,13 @@ def _run_pure_truncate(
 def _run_empty_clones(
     fs_mirroring_utils, fs_util_ceph1, src, tgt, src_base, source_fs, target_fs, dirs
 ):
-    """Scenario 2 — upstream test_cephfs_mirror_blockdiff_empty_clones."""
+    """Scenario 2 — IBMCEPH-21571 / upstream empty-clones blockdiff."""
     empty_dir = dirs["empty"]
     mirror_path = f"/{empty_dir}"
     file_path = f"{src_base}/{empty_dir}/f"
 
     log.info("=" * 60)
-    log.info("SCENARIO 2: blockdiff empty clones")
+    log.info("SCENARIO 2: IBMCEPH-21571 blockdiff empty clones")
     log.info("=" * 60)
 
     fs_info = fs_util_ceph1.get_fs_info(src, source_fs)
@@ -651,11 +755,335 @@ def _run_directory_rename(
     return mirror_path
 
 
+def _run_intra_object_shrink(
+    fs_mirroring_utils, src, tgt, src_base, tgt_base, source_fs, target_fs, dirs
+):
+    """IBMCEPH-23403 — truncate inside an object, then sparse-regrow.
+
+    32 MiB is above cephfs_mirror_blockdiff_min_file_size (16 MiB). A file of
+    exactly that threshold is copied in full and hides the bug.
+    """
+    shrink_dir = dirs["shrink"]
+    mirror_path = f"/{shrink_dir}"
+    file_name = "regrow.bin"
+    file_path = f"{src_base}/{shrink_dir}/{file_name}"
+    full_size = 32 * 1024 * 1024
+    shrunk_size = 5 * 1024 * 1024
+    tail = full_size - shrunk_size
+
+    log.info("=" * 60)
+    log.info("SCENARIO 5: IBMCEPH-23403 intra-object shrink then sparse regrow")
+    log.info("=" * 60)
+
+    src.exec_command(sudo=True, cmd=f"mkdir -p {src_base}/{shrink_dir}")
+    src.exec_command(
+        sudo=True,
+        cmd=f"dd if=/dev/urandom of={file_path} bs=1M count=32 conv=fsync",
+    )
+    src.exec_command(sudo=True, cmd=f"touch -m -d '{_MTIME_SNAP_A}' {file_path}")
+    fs_mirroring_utils.add_path_for_mirroring(src, source_fs, mirror_path)
+
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=shrink_dir,
+        snap_name="snap_a",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src.exec_command(sudo=True, cmd=f"truncate -s {shrunk_size} {file_path}")
+    src.exec_command(sudo=True, cmd=f"truncate -s {full_size} {file_path}")
+    src.exec_command(sudo=True, cmd=f"touch -m -d '{_MTIME_SNAP_B}' {file_path}")
+
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=shrink_dir,
+        snap_name="snap_b",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src_snap = f"{src_base}/{shrink_dir}/.snap/snap_b/{file_name}"
+    tgt_snap = f"{tgt_base}/{shrink_dir}/.snap/snap_b/{file_name}"
+    source_state = _snapshot_file_state(src, src_snap)
+    dest_state = _snapshot_file_state(tgt, tgt_snap)
+    src_tail = _nonzero_span(src, src_snap, shrunk_size, tail)
+    tgt_tail = _nonzero_span(tgt, tgt_snap, shrunk_size, tail)
+    log.info(
+        "intra-object shrink: source=%s dest=%s src_tail_nz=%s tgt_tail_nz=%s",
+        source_state,
+        dest_state,
+        src_tail,
+        tgt_tail,
+    )
+    if source_state != dest_state or dest_state[1] != full_size:
+        raise CommandFailed(
+            f"IBMCEPH-23403 size/digest mismatch: source={source_state} dest={dest_state}"
+        )
+    if src_tail != 0 or tgt_tail != 0:
+        raise CommandFailed(
+            f"IBMCEPH-23403 stale tail: source_nonzero={src_tail} "
+            f"peer_nonzero={tgt_tail} over [{shrunk_size},{full_size})"
+        )
+    log.info("SCENARIO 5 PASSED: IBMCEPH-23403 intra-object shrink")
+    return mirror_path
+
+
+def _run_hole_object_create(
+    fs_mirroring_utils, src, tgt, src_base, tgt_base, source_fs, target_fs, dirs
+):
+    """IBMCEPH-19433 — object created in a hole between snapshots."""
+    hole_dir = dirs["hole"]
+    mirror_path = f"/{hole_dir}"
+    file_name = "hole.bin"
+    file_path = f"{src_base}/{hole_dir}/{file_name}"
+    chunk_off = 32 * 1024 * 1024
+    chunk_len = 1024 * 1024
+
+    log.info("=" * 60)
+    log.info("SCENARIO 6: IBMCEPH-19433 object created between snapshots")
+    log.info("=" * 60)
+
+    src.exec_command(sudo=True, cmd=f"mkdir -p {src_base}/{hole_dir}")
+    src.exec_command(sudo=True, cmd=f"truncate -s 64M {file_path}")
+    src.exec_command(
+        sudo=True,
+        cmd=f"dd if=/dev/urandom of={file_path} bs=1M count=1 conv=notrunc,fsync",
+    )
+    src.exec_command(sudo=True, cmd=f"touch -m -d '{_MTIME_SNAP_A}' {file_path}")
+    fs_mirroring_utils.add_path_for_mirroring(src, source_fs, mirror_path)
+
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=hole_dir,
+        snap_name="snap_a",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src.exec_command(
+        sudo=True,
+        cmd=(
+            f"dd if=/dev/urandom of={file_path} bs=1M seek=32 count=1 "
+            f"conv=notrunc,fsync"
+        ),
+    )
+    src.exec_command(sudo=True, cmd=f"touch -m -d '{_MTIME_SNAP_B}' {file_path}")
+
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=hole_dir,
+        snap_name="snap_b",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src_snap = f"{src_base}/{hole_dir}/.snap/snap_b/{file_name}"
+    tgt_snap = f"{tgt_base}/{hole_dir}/.snap/snap_b/{file_name}"
+    source_state = _snapshot_file_state(src, src_snap)
+    dest_state = _snapshot_file_state(tgt, tgt_snap)
+    src_chunk = _nonzero_span(src, src_snap, chunk_off, chunk_len)
+    tgt_chunk = _nonzero_span(tgt, tgt_snap, chunk_off, chunk_len)
+    log.info(
+        "hole fill: source=%s dest=%s src_chunk_nz=%s tgt_chunk_nz=%s",
+        source_state,
+        dest_state,
+        src_chunk,
+        tgt_chunk,
+    )
+    if source_state != dest_state:
+        raise CommandFailed(
+            f"IBMCEPH-19433 digest mismatch: source={source_state} dest={dest_state}"
+        )
+    if src_chunk == 0 or tgt_chunk != src_chunk:
+        raise CommandFailed(
+            f"IBMCEPH-19433 missing new object: source_nonzero={src_chunk} "
+            f"peer_nonzero={tgt_chunk} at [{chunk_off},{chunk_off + chunk_len})"
+        )
+    log.info("SCENARIO 6 PASSED: IBMCEPH-19433 hole object create")
+    return mirror_path
+
+
+def _run_dirfrag_split(
+    fs_mirroring_utils,
+    fs_util_ceph1,
+    src,
+    tgt,
+    src_base,
+    tgt_base,
+    source_fs,
+    target_fs,
+    dirs,
+):
+    """IBMCEPH-23400 — dirfrag split between snapshots must sync every name."""
+    split_dir = dirs["split"]
+    mirror_path = f"/{split_dir}"
+    abs_dir = f"{src_base}/{split_dir}"
+
+    log.info("=" * 60)
+    log.info("SCENARIO 7: IBMCEPH-23400 dirfrag split between snapshots")
+    log.info("=" * 60)
+
+    src.exec_command(sudo=True, cmd=f"mkdir -p {abs_dir}")
+    src.exec_command(
+        sudo=True,
+        cmd=(
+            f"for i in $(seq 0 19); do "
+            f"printf 'f%s\\n' \"$i\" > {abs_dir}/f$(printf '%03d' \"$i\"); "
+            f"done"
+        ),
+    )
+    fs_mirroring_utils.add_path_for_mirroring(src, source_fs, mirror_path)
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=split_dir,
+        snap_name="snap_a",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src.exec_command(
+        sudo=True,
+        cmd=(
+            f"for i in $(seq 20 99); do "
+            f"printf 'f%s\\n' \"$i\" > {abs_dir}/f$(printf '%03d' \"$i\"); "
+            f"done"
+        ),
+    )
+    # Touch the dir so the inode is in MDS cache before dirfrag split.
+    src.exec_command(sudo=True, cmd=f"ls {abs_dir} >/dev/null")
+    _split_dirfrag(src, source_fs, mirror_path, bits=3)
+    src.exec_command(
+        sudo=True,
+        cmd=f"printf 'after_split\\n' > {abs_dir}/after_split",
+    )
+
+    src.exec_command(sudo=True, cmd="ceph crash archive-all", check_ec=False)
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=split_dir,
+        snap_name="snap_b",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+    _assert_no_new_crashes(fs_util_ceph1, src, "IBMCEPH-23400 dirfrag-split snap_b")
+
+    src_names = set(_list_dir(src, f"{abs_dir}/.snap/snap_b"))
+    tgt_names = set(_list_dir(tgt, f"{tgt_base}/{split_dir}/.snap/snap_b"))
+    if (
+        src_names != tgt_names
+        or "after_split" not in tgt_names
+        or len(tgt_names) != 101
+    ):
+        raise CommandFailed(
+            f"IBMCEPH-23400 name mismatch: source={sorted(src_names)} "
+            f"peer={sorted(tgt_names)}"
+        )
+    log.info(
+        "SCENARIO 7 PASSED: IBMCEPH-23400 dirfrag split (%s names)", len(tgt_names)
+    )
+    return mirror_path
+
+
+def _run_name_delta(
+    fs_mirroring_utils,
+    fs_util_ceph1,
+    src,
+    tgt,
+    src_base,
+    tgt_base,
+    source_fs,
+    target_fs,
+    dirs,
+):
+    """IBMCEPH-22969 — deleted name, created name, and new hardlink."""
+    names_dir = dirs["names"]
+    mirror_path = f"/{names_dir}"
+    abs_dir = f"{src_base}/{names_dir}"
+    src_bytes = "keep-me\n"
+
+    log.info("=" * 60)
+    log.info("SCENARIO 8: IBMCEPH-22969 snapdiff delete, create, hardlink")
+    log.info("=" * 60)
+
+    src.exec_command(sudo=True, cmd=f"mkdir -p {abs_dir}/keep")
+    _write_file(src, f"{abs_dir}/a", "gone\n")
+    _write_file(src, f"{abs_dir}/b", "b\n")
+    _write_file(src, f"{abs_dir}/c", "c\n")
+    _write_file(src, f"{abs_dir}/keep/src", src_bytes)
+    fs_mirroring_utils.add_path_for_mirroring(src, source_fs, mirror_path)
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=names_dir,
+        snap_name="snap_a",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+
+    src.exec_command(sudo=True, cmd=f"rm -f {abs_dir}/a")
+    _write_file(src, f"{abs_dir}/d", "created\n")
+    src.exec_command(sudo=True, cmd=f"ln {abs_dir}/keep/src {abs_dir}/link")
+
+    src.exec_command(sudo=True, cmd="ceph crash archive-all", check_ec=False)
+    fs_mirroring_utils.sync_and_verify_snapshot(
+        source_client=src,
+        target_client=tgt,
+        source_mount=src_base,
+        dir_name=names_dir,
+        snap_name="snap_b",
+        source_fs=source_fs,
+        target_fs=target_fs,
+        mirror_path=mirror_path,
+    )
+    _assert_no_new_crashes(fs_util_ceph1, src, "IBMCEPH-22969 name-delta snap_b")
+
+    peer_snap = f"{tgt_base}/{names_dir}/.snap/snap_b"
+    peer_names = set(_list_dir(tgt, peer_snap))
+    expected = {"b", "c", "d", "keep", "link"}
+    if peer_names != expected:
+        raise CommandFailed(
+            f"IBMCEPH-22969 peer names {sorted(peer_names)} != {sorted(expected)}"
+        )
+    if _path_exists(tgt, f"{peer_snap}/a"):
+        raise CommandFailed("IBMCEPH-22969 deleted name 'a' still on peer snap_b")
+    linked = _read_file(tgt, f"{peer_snap}/link")
+    if linked != src_bytes:
+        raise CommandFailed(
+            f"IBMCEPH-22969 hardlink content {linked!r} != {src_bytes!r}"
+        )
+    log.info("SCENARIO 8 PASSED: IBMCEPH-22969 name delta")
+    return mirror_path
+
+
 def run(ceph_cluster, **kw):
     """
     validate_snapdiff_blockdiff_scenarios (CEPH-83633198)
 
-    Validate pure-truncate, empty-clones, sparse-file, and directory-rename sync.
+    Validate pure-truncate, empty-clones (IBMCEPH-21571), sparse-file,
+    directory-rename, intra-object shrink (IBMCEPH-23403), hole-object
+    create (IBMCEPH-19433), dirfrag split (IBMCEPH-23400), and snapdiff
+    name delta (IBMCEPH-22969).
 
     Returns:
         0 on success, 1 on failure, -1 if skipped (RHCS < 10.0).
@@ -770,12 +1198,7 @@ def run(ceph_cluster, **kw):
             random.choice(string.ascii_lowercase + string.digits) for _ in range(6)
         )
         dirs = _scenario_dirs(dir_suffix)
-        scenario_dir_names = [
-            dirs["pure"],
-            dirs["empty"],
-            dirs["sparse"],
-            dirs["rename"],
-        ]
+        scenario_dir_names = _scenario_dir_names(dirs)
         fuse_src = f"/mnt/cephfs_fuse{mounting_dir}_primary/"
         fuse_tgt = f"/mnt/cephfs_fuse{mounting_dir}_secondary/"
 
@@ -860,6 +1283,60 @@ def run(ceph_cluster, **kw):
                     dirs,
                 ),
             ),
+            (
+                "intra_object_shrink",
+                lambda: _run_intra_object_shrink(
+                    fs_mirroring_utils,
+                    src,
+                    tgt,
+                    src_base,
+                    tgt_base,
+                    source_fs,
+                    target_fs,
+                    dirs,
+                ),
+            ),
+            (
+                "hole_object_create",
+                lambda: _run_hole_object_create(
+                    fs_mirroring_utils,
+                    src,
+                    tgt,
+                    src_base,
+                    tgt_base,
+                    source_fs,
+                    target_fs,
+                    dirs,
+                ),
+            ),
+            (
+                "dirfrag_split",
+                lambda: _run_dirfrag_split(
+                    fs_mirroring_utils,
+                    fs_util_ceph1,
+                    src,
+                    tgt,
+                    src_base,
+                    tgt_base,
+                    source_fs,
+                    target_fs,
+                    dirs,
+                ),
+            ),
+            (
+                "name_delta",
+                lambda: _run_name_delta(
+                    fs_mirroring_utils,
+                    fs_util_ceph1,
+                    src,
+                    tgt,
+                    src_base,
+                    tgt_base,
+                    source_fs,
+                    target_fs,
+                    dirs,
+                ),
+            ),
         ]
         for name, runner in scenarios:
             try:
@@ -876,7 +1353,8 @@ def run(ceph_cluster, **kw):
         log.info("=" * 60)
         log.info(
             "ALL SNAPDIFF/BLOCKDIFF SCENARIOS PASSED "
-            "(truncate + empty-clones + sparse + directory-rename)"
+            "(truncate + empty-clones/21571 + sparse + directory-rename + "
+            "23403 + 19433 + 23400 + 22969)"
         )
         log.info("=" * 60)
         return 0
@@ -897,11 +1375,7 @@ def run(ceph_cluster, **kw):
 
         if config.get("cleanup", True):
             log.info("Cleanup")
-            scenario_dir_names = (
-                [dirs["pure"], dirs["empty"], dirs["sparse"], dirs["rename"]]
-                if dirs
-                else []
-            )
+            scenario_dir_names = _scenario_dir_names(dirs) if dirs else []
             try:
                 if source_clients and fuse_src and scenario_dir_names:
                     _cleanup_scenario_dirs(
